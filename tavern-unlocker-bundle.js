@@ -649,6 +649,9 @@
     if (!plainBytes && modeSuffix) {
       plainBytes = aeadDecrypt(keyBytes, nonce, ciphertext, tag, utf8ToBytes(`card-vault:v1:${vault.card_id}`));
     }
+    if (!plainBytes && !modeSuffix) {
+      plainBytes = aeadDecrypt(keyBytes, nonce, ciphertext, tag, utf8ToBytes(`card-vault:v1:${vault.card_id}:memory_play`));
+    }
     if (!plainBytes) return null;
     return JSON.parse(bytesToUtf8(plainBytes));
   }
@@ -671,6 +674,147 @@
   // ============================================================================
   function deepClone(obj) {
     return obj === undefined ? undefined : JSON.parse(JSON.stringify(obj));
+  }
+
+  const LOREBOOK_PERMISSIONS = ['editable', 'readonly', 'toggle_only', 'hidden'];
+
+  function normalizeLorebookPermission(perm, fallback = 'editable') {
+    return LOREBOOK_PERMISSIONS.includes(perm) ? perm :
+      LOREBOOK_PERMISSIONS.includes(fallback) ? fallback : 'editable';
+  }
+
+  function getLorebookEntryKey(entry, index) {
+    return String(entry.id ?? entry.uid ?? index);
+  }
+
+  function getLorebookEntriesArray(book) {
+    if (!book || book.entries == null) return [];
+    if (typeof book.entries !== 'object') throw new TypeError('世界书 entries 必须是数组或对象');
+    const entries = deepClone(Object.values(book.entries));
+    const used = new Set();
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new TypeError('世界书条目必须是对象');
+      for (const id of [entry.id, entry.uid]) {
+        if (id != null && !['string', 'number'].includes(typeof id)) throw new TypeError('条目标识必须是字符串或数字');
+      }
+      if (entry.id != null || entry.uid != null) {
+        const key = getLorebookEntryKey(entry);
+        if (used.has(key)) throw new Error('世界书条目标识重复: ' + key);
+        used.add(key);
+      }
+    }
+    entries.forEach((entry, index) => {
+      if (entry.id == null && entry.uid == null) {
+        let id = index;
+        while (used.has(String(id))) id++;
+        entry.id = entry.uid = id;
+        used.add(String(id));
+      } else {
+        if (entry.id == null) entry.id = entry.uid;
+        if (entry.uid == null) entry.uid = entry.id;
+      }
+    });
+    return entries;
+  }
+
+  function normalizeLorebookPolicy(rawPolicy, book) {
+    const raw = rawPolicy || {};
+    if (typeof raw !== 'object' || Array.isArray(raw)) throw new TypeError('世界书权限策略必须是对象');
+    getLorebookEntriesArray(book);
+    const fallback = normalizeLorebookPermission(raw.default_permission);
+    if (raw.entries != null && (typeof raw.entries !== 'object' || Array.isArray(raw.entries))) {
+      throw new TypeError('世界书权限 entries 必须是对象');
+    }
+    return {
+      default_permission: fallback,
+      allow_create: raw.allow_create === undefined ? true : Boolean(raw.allow_create),
+      entries: Object.fromEntries(Object.entries(raw.entries || {}).map(([key, perm]) =>
+        [key, normalizeLorebookPermission(perm, fallback)]))
+    };
+  }
+
+  function getEntryPermission(entry, index, policy) {
+    const fallback = normalizeLorebookPermission(policy && policy.default_permission);
+    const key = getLorebookEntryKey(entry, index);
+    return normalizeLorebookPermission(policy && policy.entries &&
+      Object.prototype.hasOwnProperty.call(policy.entries, key) ? policy.entries[key] : fallback, fallback);
+  }
+
+  function synchronizeLorebookEntry(entry, original = {}) {
+    const result = deepClone(entry);
+    for (const [primary, alias, fallback] of [
+      ['keys', 'key', []], ['secondary_keys', 'keysecondary', []],
+      ['insertion_order', 'order', 100]
+    ]) {
+      const aliasChanged = JSON.stringify(entry[alias]) !== JSON.stringify(original[alias]);
+      const primaryChanged = JSON.stringify(entry[primary]) !== JSON.stringify(original[primary]);
+      result[primary] = deepClone(!primaryChanged && aliasChanged ? entry[alias] : entry[primary] ?? entry[alias] ?? fallback);
+      result[alias] = deepClone(result[primary]);
+    }
+    const changedDisable = entry.disable !== original.disable && entry.enabled === original.enabled;
+    result.enabled = changedDisable ? !Boolean(entry.disable) : entry.enabled !== undefined ? Boolean(entry.enabled) : !entry.disable;
+    result.disable = !result.enabled;
+    return result;
+  }
+
+  function applyLorebookEditsWithPolicy(originalBook, policy, editedVisibleEntries) {
+    if (!Array.isArray(editedVisibleEntries)) throw new TypeError('编辑后的世界书条目必须是数组');
+    const book = deepClone(originalBook || { entries: [] });
+    const originals = getLorebookEntriesArray(book);
+    const normalizedPolicy = normalizeLorebookPolicy(policy, book);
+    const edits = new Map();
+    editedVisibleEntries.forEach((entry, index) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new TypeError('编辑条目必须是对象');
+      const key = getLorebookEntryKey(entry, index);
+      if (edits.has(key)) throw new Error('编辑条目标识重复: ' + key);
+      edits.set(key, entry);
+    });
+    const originalKeys = new Set(originals.map(getLorebookEntryKey));
+    const reserved = new Set([...originalKeys, ...originals.flatMap(e => [String(e.id), String(e.uid)])]);
+    const result = [];
+    originals.forEach((entry, index) => {
+      const perm = getEntryPermission(entry, index, normalizedPolicy);
+      const edit = edits.get(getLorebookEntryKey(entry, index));
+      if (perm === 'editable') {
+        if (edit) result.push(synchronizeLorebookEntry({ ...entry, ...edit, id: entry.id, uid: entry.uid }, entry));
+      } else if (perm === 'toggle_only' && edit) {
+        const toggled = synchronizeLorebookEntry({ ...entry, enabled: edit.enabled, disable: edit.disable }, entry);
+        result.push({ ...entry, enabled: toggled.enabled, disable: toggled.disable });
+      } else result.push(entry);
+    });
+    if (normalizedPolicy.allow_create) {
+      editedVisibleEntries.forEach((entry, index) => {
+        if (originalKeys.has(getLorebookEntryKey(entry, index))) return;
+        let id = 0;
+        while (reserved.has(String(id))) id++;
+        reserved.add(String(id));
+        result.push(synchronizeLorebookEntry({ ...entry, id, uid: id,
+          extensions: { ...entry.extensions, card_vault_user_created: true } }));
+      });
+    }
+    book.entries = result;
+    return book;
+  }
+
+  function reencryptVaultWithKey(existingVault, newPayload, keyBytes) {
+    if (!existingVault || existingVault.v !== 1 || typeof existingVault.card_id !== 'string' || !existingVault.card_id.trim()) {
+      throw new TypeError('无效的 encrypted_vault / card_id');
+    }
+    const kdf = existingVault.kdf;
+    if (!kdf || kdf.alg !== 'PBKDF2-SHA256' || !Number.isSafeInteger(kdf.iter) || kdf.iter < 1 ||
+        typeof kdf.salt !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(kdf.salt) || base64ToBytes(kdf.salt).length !== 16) {
+      throw new TypeError('无效的 vault KDF');
+    }
+    if (!(keyBytes instanceof Uint8Array) || keyBytes.length !== 32) throw new TypeError('密钥必须为 32 字节 Uint8Array');
+    if (!newPayload || typeof newPayload !== 'object' || Array.isArray(newPayload)) throw new TypeError('payload 必须是对象');
+    const mode = existingVault.mode || 'memory_play';
+    if (!['memory_play', 'full_restore'].includes(mode)) throw new TypeError('无效的 vault mode');
+    const nonce = randomBytes(12);
+    if (existingVault.cipher && bytesToBase64(nonce) === existingVault.cipher.nonce) throw new Error('随机 nonce 重复，请重试');
+    const { ciphertext, tag } = aeadEncrypt(keyBytes, nonce, utf8ToBytes(JSON.stringify(newPayload)),
+      utf8ToBytes(`card-vault:v1:${existingVault.card_id}:${mode}`));
+    return { ...deepClone(existingVault), cipher: { alg: 'ChaCha20-Poly1305',
+      nonce: bytesToBase64(nonce), tag: bytesToBase64(tag), data: bytesToBase64(ciphertext) }, updated_at: Date.now() };
   }
 
   function normalizeCardRoot(rawCard) {
@@ -700,10 +844,10 @@
     return card;
   }
 
-  function extractSensitivePayload(rawCard) {
+  function extractSensitivePayload(rawCard, options = {}) {
     const card = normalizeCardRoot(rawCard);
     const d = card.data;
-    return {
+    const payload = {
       meta: {
         v: 1,
         name: d.name || card.name || '',
@@ -726,6 +870,11 @@
       },
       character_book: deepClone(d.character_book ?? null)
     };
+    if (options.lorebookPolicy !== undefined && options.mode !== 'full_restore') {
+      if (payload.character_book) payload.character_book.entries = getLorebookEntriesArray(payload.character_book);
+      payload.lorebook_policy = normalizeLorebookPolicy(options.lorebookPolicy, payload.character_book);
+    }
+    return payload;
   }
 
   function lockCardJson(rawCard, password, options) {
@@ -737,7 +886,7 @@
       throw new Error('这张角色卡已经是加密状态！请拖入原始明文角色卡进行加密。');
     }
 
-    const payload = extractSensitivePayload(card);
+    const payload = extractSensitivePayload(card, opts);
     const mode = opts.mode === 'full_restore' ? 'full_restore' : 'memory_play';
     const cardIntro = typeof opts.cardIntro === 'string' ? opts.cardIntro.trim() : '';
     const poisonEnabled = Boolean(opts.poisonEnabled);
@@ -1187,6 +1336,15 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
     encryptVaultPayload,
     decryptVault,
     decryptVaultWithKey,
+    LOREBOOK_PERMISSIONS,
+    normalizeLorebookPermission,
+    getLorebookEntriesArray,
+    getLorebookEntryKey,
+    normalizeLorebookPolicy,
+    getEntryPermission,
+    applyLorebookEditsWithPolicy,
+    reencryptVaultWithKey,
+    extractSensitivePayload,
     lockCardJson,
     readCardFromPng,
     writeCardToPng,
@@ -1194,6 +1352,7 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
     verifyPngPassword
   };
 });
+
 
   const Core = globalThis.CardVaultCore || window.CardVaultCore;
   if (!Core) {
@@ -1213,6 +1372,9 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
   let unlockedCardId = null;
   let unlockedPayload = null;
   let activePromptIds = [];
+  const memoryKeys = new Map();
+  const vaultSaves = new Map();
+  let lorebookPanel = null;
 
   function escapeHtml(str) {
     return String(str || '')
@@ -1352,6 +1514,7 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
       }
       unlockedCardId = vault.card_id;
       unlockedPayload = payload;
+      memoryKeys.set(vault.card_id, keyBytes);
       return payload;
     } catch (_) {
       return null;
@@ -1630,13 +1793,13 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
       if (!entry.content || !String(entry.content).trim()) continue;
 
       const ext = entry.extensions || {};
-      const prob = ext.probability ?? entry.probability ?? 100;
-      if (prob < 100 && Math.random() * 100 > prob) continue;
+      const prob = Number(ext.probability ?? entry.probability ?? 100);
+      if (!Number.isFinite(prob) || prob <= 0 || (prob < 100 && Math.random() * 100 >= prob)) continue;
 
       let triggered = Boolean(entry.constant);
       if (!triggered) {
         const keys = Array.isArray(entry.keys) ? entry.keys : Array.isArray(entry.key) ? entry.key : [];
-        const caseSensitive = Boolean(ext.case_sensitive ?? entry.case_sensitive ?? false);
+        const caseSensitive = Boolean(ext.case_sensitive ?? entry.case_sensitive ?? entry.caseSensitive ?? false);
         if (keys.length === 0) continue;
         if (!keys.some(k => matchKey(haystack, haystackLower, k, caseSensitive))) continue;
 
@@ -1646,8 +1809,8 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
           ? entry.keysecondary
           : [];
 
-        if (entry.selective && secondaryKeys.length > 0) {
-          const logic = ext.selectiveLogic ?? 0;
+        if (entry.selective !== false && secondaryKeys.length > 0) {
+          const logic = Number(ext.selectiveLogic ?? entry.selectiveLogic ?? 0);
           const hits = secondaryKeys.filter(k => matchKey(haystack, haystackLower, k, caseSensitive)).length;
           if (logic === 0) triggered = hits > 0;
           else if (logic === 1) triggered = hits < secondaryKeys.length;
@@ -1661,14 +1824,19 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
 
       if (triggered) {
         const roleNum = ext.role ?? entry.role ?? 0;
-        const role = roleNum === 1 ? 'user' : roleNum === 2 ? 'assistant' : 'system';
+        const role = roleNum === 1 || roleNum === '1' || roleNum === 'user' ? 'user' :
+          roleNum === 2 || roleNum === '2' || roleNum === 'assistant' ? 'assistant' : 'system';
         let depth = 9998;
         const pos = ext.position ?? entry.position;
-        if (pos === 4 || pos === 'at_depth') {
-          depth = typeof ext.depth === 'number' ? ext.depth : typeof entry.depth === 'number' ? entry.depth : 4;
+        const position = pos === 4 || pos === '4' || pos === 'at_depth' ? 'at_depth' :
+          pos === 0 || pos === '0' || pos === 'before_char' ? 'before_char' : 'after_char';
+        if (position === 'at_depth') {
+          const value = Number(ext.depth ?? entry.depth ?? 4);
+          depth = Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 4;
         }
         matched.push({
-          order: entry.insertion_order ?? entry.order ?? i,
+          order: Number(entry.insertion_order ?? entry.order ?? i),
+          position,
           depth,
           role,
           content: replaceMacros(entry.content, charName)
@@ -1681,6 +1849,7 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
   }
 
   function applyDecryptedPromptsForTurn(info, payload) {
+    if (unlockedCardId === info.vault.card_id && unlockedPayload) payload = unlockedPayload;
     clearInjectedPrompts();
     if (typeof injectPrompts !== 'function') return;
 
@@ -1710,23 +1879,28 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
       recentChatText + '\n' + coreParts.join('\n'),
       charName
     );
-    const highDepthLore = loreEntries.filter(e => e.depth >= 9000);
-    const customDepthLore = loreEntries.filter(e => e.depth < 9000);
-
-    if (highDepthLore.length > 0) {
-      coreParts.push('[World Info / Lorebook]\n' + highDepthLore.map(e => e.content).join('\n\n'));
+    const beforeLore = loreEntries.filter(e => e.position === 'before_char');
+    const afterLore = loreEntries.filter(e => e.position === 'after_char');
+    const customDepthLore = loreEntries.filter(e => e.position === 'at_depth');
+    const highDepthParts = [
+      ...beforeLore.map(entry => ({ role: entry.role, content: entry.content })),
+      ...(coreParts.length ? [{ role: 'system', content: coreParts.join('\n\n') }] : []),
+      ...afterLore.map(entry => ({ role: entry.role, content: entry.content }))
+    ];
+    const groups = [];
+    for (const part of highDepthParts) {
+      const last = groups[groups.length - 1];
+      if (last && last.role === part.role) last.content += '\n\n' + part.content;
+      else groups.push({ ...part });
     }
-
-    if (coreParts.length > 0) {
-      promptsToInject.push({
-        id: PROMPT_PREFIX + 'core_defs',
-        position: 'in_chat',
-        depth: 9999,
-        role: 'system',
-        content: coreParts.join('\n\n'),
-        should_scan: true
-      });
-    }
+    groups.forEach((group, index) => promptsToInject.push({
+      id: PROMPT_PREFIX + 'core_defs_' + index,
+      position: 'in_chat',
+      depth: 9999,
+      role: group.role,
+      content: group.content,
+      should_scan: true
+    }));
 
     customDepthLore.forEach((entry, idx) => {
       promptsToInject.push({
@@ -1836,16 +2010,363 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
   // ============================================================================
   // UI Controls & Author Intro Display
   // ============================================================================
+  function cloneJson(value) { return JSON.parse(JSON.stringify(value)); }
+
+  function setLorebookSaveStatus(cardId, status) {
+    if (lorebookPanel && lorebookPanel.info.vault.card_id === cardId) lorebookPanel.status.textContent = status;
+  }
+
+  function saveReencryptedVaultToCard(info, updatedPayload) {
+    const cardId = info.vault.card_id;
+    if ((info.vault.mode || 'memory_play') !== 'memory_play') return Promise.reject(new Error('仅纯玩模式可保存加密世界书'));
+    let state = vaultSaves.get(cardId);
+    if (!state) { state = { pending: null, running: null, error: null }; vaultSaves.set(cardId, state); }
+    state.pending = { payload: cloneJson(updatedPayload), source: updatedPayload, base: unlockedPayload, info };
+    if (state.running) return state.running;
+    state.running = (async () => {
+      while (state.pending) {
+        const job = state.pending;
+        state.pending = null;
+        setLorebookSaveStatus(cardId, '加密保存中...');
+        try {
+          const ctx = getSTContext();
+          if (!ctx || typeof ctx.getRequestHeaders !== 'function') throw new Error('未读取到酒馆请求接口');
+          const ch = (ctx.characters && ctx.characters[job.info.chid]) || job.info.charData;
+          if (!ch || (job.info.avatar && ch.avatar !== job.info.avatar)) throw new Error('角色已移除或位置已变化，保存已停止');
+          const baseJson = ch.json_data ? JSON.parse(ch.json_data) : cloneJson(ch.data ?
+            { spec: 'chara_card_v2', spec_version: '2.0', data: ch.data } : ch);
+          const data = ch.data || baseJson.data || ch;
+          const currentVault = data.extensions && data.extensions[Core.VAULT_EXT_KEY] || job.info.vault;
+          if (currentVault.card_id !== cardId) throw new Error('角色保险箱标识已变化');
+          let keyBytes = memoryKeys.get(cardId);
+          if (!keyBytes) {
+            const stored = topWin.localStorage.getItem(getStorageKey(cardId));
+            if (!stored || !/^[A-Za-z0-9+/]{43}=$/.test(stored)) throw new Error('缺少有效的本机解密密钥');
+            keyBytes = Core.base64ToBytes(stored);
+          }
+          if (!keyBytes || keyBytes.length !== 32) throw new Error('本机解密密钥长度无效');
+          const newVault = Core.reencryptVaultWithKey(currentVault, job.payload, keyBytes);
+          const extensions = { ...cloneJson(data.extensions || {}), [Core.VAULT_EXT_KEY]: newVault };
+          if (!baseJson.data) baseJson.data = cloneJson(data);
+          baseJson.data.extensions = { ...baseJson.data.extensions, [Core.VAULT_EXT_KEY]: newVault };
+          if (baseJson.extensions && baseJson.extensions[Core.VAULT_EXT_KEY]) baseJson.extensions[Core.VAULT_EXT_KEY] = newVault;
+          const form = new FormData();
+          form.append('ch_name', data.name ?? ch.name ?? job.info.charName);
+          form.append('avatar_url', ch.avatar || job.info.avatar);
+          for (const field of ['description', 'personality', 'scenario', 'first_mes', 'mes_example',
+            'creator_notes', 'system_prompt', 'post_history_instructions', 'creator', 'character_version']) form.append(field, data[field] ?? ch[field] ?? '');
+          for (const field of ['chat', 'create_date']) form.append(field, ch[field] ?? data[field] ?? '');
+          form.append('tags', Array.isArray(data.tags) ? data.tags.join(',') : data.tags ?? '');
+          form.append('talkativeness', String(extensions.talkativeness ?? ch.talkativeness ?? 0.5));
+          form.append('fav', String(extensions.fav ?? ch.fav ?? false));
+          form.append('world', extensions.world ?? '');
+          form.append('depth_prompt_prompt', extensions.depth_prompt?.prompt ?? '');
+          form.append('depth_prompt_depth', String(extensions.depth_prompt?.depth ?? 4));
+          form.append('depth_prompt_role', extensions.depth_prompt?.role ?? 'system');
+          for (const greeting of data.alternate_greetings || []) form.append('alternate_greetings', greeting);
+          form.append('extensions', JSON.stringify(extensions));
+          form.append('json_data', JSON.stringify(baseJson));
+          const headers = { ...ctx.getRequestHeaders() };
+          for (const key of Object.keys(headers)) if (key.toLowerCase() === 'content-type') delete headers[key];
+          const response = await topWin.fetch('/api/characters/edit', { method: 'POST', headers, body: form, cache: 'no-cache', keepalive: true });
+          if (!response.ok) throw new Error('写回加密角色卡失败 (HTTP ' + response.status + ')');
+          if (ch.data) ch.data.extensions = extensions;
+          if (ch.extensions) ch.extensions = { ...ch.extensions, [Core.VAULT_EXT_KEY]: newVault };
+          ch.json_data = JSON.stringify(baseJson);
+          job.info.vault = newVault; job.info.charData = ch; info.vault = newVault;
+          if (unlockedCardId === cardId && unlockedPayload === job.base) unlockedPayload = job.source;
+          state.error = null;
+          const hasEdits = lorebookPanel && lorebookPanel.info.vault.card_id === cardId && lorebookPanel.timer;
+          setLorebookSaveStatus(cardId, state.pending || hasEdits ? '加密保存中...' : '已加密保存 ✓');
+        } catch (error) {
+          if (!state.pending) state.pending = job;
+          state.error = error; setLorebookSaveStatus(cardId, '保存失败，点此重试'); throw error;
+        }
+      }
+    })().finally(() => { state.running = null; });
+    return state.running;
+  }
+
+  function loreElement(tag, className, text) {
+    const el = topDoc.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  function loreButton(parent, text, action) {
+    const button = loreElement('button', 'menu_button', text);
+    button.type = 'button'; button.onclick = action; parent.appendChild(button); return button;
+  }
+
+  function lorePosition(entry) {
+    const pos = entry.extensions?.position ?? entry.position;
+    return [4, '4', 'at_depth'].includes(pos) ? 'at_depth' : [0, '0', 'before_char'].includes(pos) ? 'before_char' : 'after_char';
+  }
+
+  function updateLorebookButton(info) {
+    const button = topDoc.getElementById('th-card-vault-lorebook-button');
+    if (!button || unlockedCardId !== info.vault.card_id || !unlockedPayload) return;
+    const book = unlockedPayload.character_book;
+    const policy = Core.normalizeLorebookPolicy(unlockedPayload.lorebook_policy, book);
+    const visible = Core.getLorebookEntriesArray(book).filter((entry, index) => Core.getEntryPermission(entry, index, policy) !== 'hidden');
+    button.textContent = '世界书 (' + visible.filter(e => e.enabled !== false && e.disable !== true).length + '/' + visible.length + ')';
+  }
+
+  async function flushLorebookPanel(panel = lorebookPanel) {
+    if (!panel) return;
+    if (panel.timer) { clearTimeout(panel.timer); panel.timer = null; }
+    const state = vaultSaves.get(panel.info.vault.card_id);
+    if (panel.dirty || state?.error) {
+      const payload = panel.payload; panel.dirty = false;
+      try { await saveReencryptedVaultToCard(panel.info, payload); }
+      catch (error) { panel.dirty = true; throw error; }
+    } else if (state?.running) await state.running;
+  }
+
+  function removeLorebookPanel(panel) {
+    if (panel.timer) clearTimeout(panel.timer);
+    panel.root.remove(); topDoc.getElementById('th-card-vault-lorebook-style')?.remove();
+    if (lorebookPanel === panel) lorebookPanel = null;
+  }
+
+  function closeLorebookPanel(force = false) {
+    const panel = lorebookPanel;
+    if (!panel) return Promise.resolve();
+    const saving = flushLorebookPanel(panel);
+    if (force) removeLorebookPanel(panel);
+    return saving.then(() => { if (!force) removeLorebookPanel(panel); });
+  }
+
+  function reportLorebookError(error) {
+    console.error('[CardVault] Lorebook save:', error); notify('error', error.message);
+  }
+
+  function splitLorebookKeys(text) {
+    const source = String(text ?? '');
+    const keys = [];
+    let current = '';
+    let inRegex = false;
+    let escaped = false;
+    for (const char of source) {
+      if (inRegex) {
+        current += char;
+        if (escaped) escaped = false;
+        else if (char.charCodeAt(0) === 92) escaped = true;
+        else if (char === '/') inRegex = false;
+        continue;
+      }
+      if (char === '/' && current.trim() === '') inRegex = true;
+      if ((char === ',' || char === '，') && !inRegex) {
+        const value = current.trim();
+        if (value) keys.push(value);
+        current = '';
+      } else {
+        current += char;
+      }
+    }
+    const value = current.trim();
+    if (value) keys.push(value);
+    return keys;
+  }
+
+  function openLorebookPanel(info) {
+    if (info.vault.mode === 'full_restore' || unlockedCardId !== info.vault.card_id || !unlockedPayload || lorebookPanel) return;
+    const style = loreElement('style'); style.id = 'th-card-vault-lorebook-style';
+    style.textContent = `
+      #th-card-vault-lorebook{position:fixed;inset:4vh 4vw;z-index:2147483000;display:flex;flex-direction:column;gap:10px;padding:16px;border-radius:12px;box-shadow:0 12px 60px #0008;box-sizing:border-box;color:var(--SmartThemeBodyColor,#e6edf3);background:var(--SmartThemeBlurTintColor,rgba(20,24,33,.96));border:1px solid var(--SmartThemeBorderColor,rgba(255,255,255,.14));font:14px sans-serif}
+      #th-card-vault-lorebook *{box-sizing:border-box}
+      #th-card-vault-lorebook .cv-toolbar,#th-card-vault-lorebook .cv-entry-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+      #th-card-vault-lorebook .cv-grow{flex:1;min-width:100px;overflow-wrap:anywhere}
+      #th-card-vault-lorebook .cv-badge,#th-card-vault-lorebook .cv-meta{font-size:12px;color:var(--SmartThemeEmColor,#9fb0c7)}
+      #th-card-vault-lorebook .cv-badge{padding:3px 7px;border:1px solid var(--SmartThemeBorderColor,rgba(255,255,255,.14));border-radius:12px}
+      #th-card-vault-lorebook .cv-list{overflow:auto;flex:1;min-height:0}
+      #th-card-vault-lorebook .cv-entry{border:1px solid var(--SmartThemeBorderColor,rgba(255,255,255,.14));border-radius:7px;margin:7px 0}
+      #th-card-vault-lorebook .cv-entry-head{padding:8px;background:rgba(127,127,127,.07)}
+      #th-card-vault-lorebook .cv-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:10px;padding:12px}
+      #th-card-vault-lorebook .cv-field{display:flex;flex-direction:column;gap:5px;color:var(--SmartThemeEmColor,#9fb0c7)}
+      #th-card-vault-lorebook .cv-wide{grid-column:1/-1}
+      #th-card-vault-lorebook input:not([type=checkbox]),#th-card-vault-lorebook textarea,#th-card-vault-lorebook select{width:100%;padding:7px;border-radius:5px;color:var(--SmartThemeBodyColor,#e6edf3);background:var(--SmartThemeBlurTintColor,rgba(20,24,33,.96));border:1px solid var(--SmartThemeBorderColor,rgba(255,255,255,.14))}
+      #th-card-vault-lorebook textarea{min-height:180px;resize:vertical}
+      #th-card-vault-lorebook button{color:var(--SmartThemeQuoteColor,#7fb3ff);cursor:pointer;min-height:30px}
+      #th-card-vault-lorebook button:disabled,#th-card-vault-lorebook input:disabled,#th-card-vault-lorebook select:disabled{opacity:.55;cursor:default}
+      #th-card-vault-lorebook [hidden]{display:none!important}
+      @media(max-width:600px){#th-card-vault-lorebook{inset:1vh 1vw;padding:10px}}
+    `;
+    topDoc.head.appendChild(style);
+    const book = unlockedPayload.character_book || { name: info.charName + ' 世界书', entries: [] };
+    const panel = { info, original: cloneJson(book), policy: Core.normalizeLorebookPolicy(unlockedPayload.lorebook_policy, book),
+      payload: unlockedPayload, entries: [], expanded: new Set(), timer: null, dirty: false };
+    panel.entries = Core.getLorebookEntriesArray(book).filter((entry, index) => Core.getEntryPermission(entry, index, panel.policy) !== 'hidden');
+    panel.root = loreElement('section'); panel.root.id = 'th-card-vault-lorebook';
+    panel.root.setAttribute('role', 'dialog'); panel.root.setAttribute('aria-label', '加密世界书');
+    lorebookPanel = panel;
+    const toolbar = loreElement('div', 'cv-toolbar');
+    toolbar.appendChild(loreElement('strong', 'cv-grow', book.name || '加密世界书'));
+    toolbar.appendChild(loreElement('span', 'cv-badge', '加密保护 · 导出仍为加密态'));
+    panel.status = loreButton(toolbar, vaultSaves.get(info.vault.card_id)?.error ? '保存失败，点此重试' : '已加密保存 ✓',
+      () => flushLorebookPanel(panel).catch(reportLorebookError));
+    loreButton(toolbar, '立即保存', () => { panel.dirty = true; flushLorebookPanel(panel).catch(reportLorebookError); });
+    loreButton(toolbar, '关闭', () => closeLorebookPanel().catch(reportLorebookError));
+    panel.root.appendChild(toolbar);
+    const filters = loreElement('div', 'cv-toolbar');
+    const search = loreElement('input', 'cv-grow'); search.type = 'search'; search.placeholder = '搜索标题、关键词、正文';
+    search.setAttribute('aria-label', '搜索条目');
+    const statusFilter = loreElement('select');
+    for (const [value, label] of [['all', '全部'], ['enabled', '已启用'], ['disabled', '已禁用'], ['constant', '常驻蓝灯'], ['keyword', '关键词绿灯']]) {
+      const option = loreElement('option', '', label); option.value = value; statusFilter.appendChild(option);
+    }
+    filters.appendChild(search); filters.appendChild(statusFilter);
+    const list = loreElement('div', 'cv-list'); const count = loreElement('span', 'cv-meta');
+    panel.root.appendChild(filters); panel.root.appendChild(count); panel.root.appendChild(list);
+
+    function permission(entry, index) { return Core.getEntryPermission(entry, index, panel.policy); }
+    function title(entry, perm) { return entry.comment || entry.name || (perm === 'toggle_only' ? '' : (entry.keys || entry.key || [])[0]) || '未命名条目'; }
+    function commit() {
+      const merged = Core.applyLorebookEditsWithPolicy(panel.original, panel.policy, panel.entries);
+      panel.original = merged;
+      panel.payload = { ...panel.payload, character_book: merged, lorebook_policy: cloneJson(panel.policy) };
+      if (unlockedCardId === info.vault.card_id) unlockedPayload = panel.payload;
+      panel.dirty = true; panel.status.textContent = '加密保存中...';
+      if (panel.timer) clearTimeout(panel.timer);
+      panel.timer = setTimeout(() => { panel.timer = null; flushLorebookPanel(panel).catch(reportLorebookError); }, 600);
+      updateLorebookButton(info);
+    }
+    function addEntry(source) {
+      const used = new Set(Core.getLorebookEntriesArray(panel.original).flatMap(e => [String(e.id), String(e.uid)]));
+      let id = 0; while (used.has(String(id))) id++;
+      const entry = source ? cloneJson(source) : { comment: '', content: '', keys: [], secondary_keys: [], enabled: true, disable: false,
+        constant: false, position: 'before_char', depth: 4, role: 0, insertion_order: 100, probability: 100, selective: true };
+      entry.id = entry.uid = id; entry.extensions = { ...entry.extensions, card_vault_user_created: true };
+      if (source) entry.comment = (source.comment || '条目') + ' (副本)';
+      panel.policy.entries = { ...panel.policy.entries, [String(id)]: 'editable' };
+      panel.entries.push(entry); panel.expanded.add(String(id)); search.value = ''; statusFilter.value = 'all';
+      commit(); render();
+      Array.from(list.children).find(row => row.dataset.entryKey === String(id))?.querySelector('[data-field=comment]')?.focus();
+    }
+    if (panel.policy.allow_create) loreButton(filters, '+ 新增条目', () => addEntry());
+    loreButton(filters, '全部展开', () => { panel.entries.forEach((e, i) => { if (permission(e, i) !== 'toggle_only') panel.expanded.add(Core.getLorebookEntryKey(e, i)); }); render(); });
+    loreButton(filters, '全部折叠', () => { panel.expanded.clear(); render(); });
+
+    function render() {
+      list.replaceChildren(); const query = search.value.trim().toLowerCase(); let matches = 0;
+      panel.entries.forEach((entry, index) => {
+        const perm = permission(entry, index); if (perm === 'hidden') return;
+        const searchable = perm === 'toggle_only' ? [entry.comment, entry.name].filter(Boolean).join(' ') :
+          [entry.comment, entry.name, ...(entry.keys || entry.key || []), ...(entry.secondary_keys || entry.keysecondary || []), entry.content].join(' ');
+        if (query && !searchable.toLowerCase().includes(query)) return;
+        const enabled = entry.enabled !== false && entry.disable !== true; const filter = statusFilter.value;
+        if (filter === 'enabled' && !enabled || filter === 'disabled' && enabled) return;
+        if ((filter === 'constant' || filter === 'keyword') && (perm === 'toggle_only' || Boolean(entry.constant) !== (filter === 'constant'))) return;
+        matches++; const key = Core.getLorebookEntryKey(entry, index);
+        const row = loreElement('article', 'cv-entry'); row.dataset.entryKey = key; row.dataset.permission = perm;
+        const header = loreElement('div', 'cv-entry-head');
+        const toggle = loreElement('input'); toggle.type = 'checkbox'; toggle.checked = enabled; toggle.disabled = perm === 'readonly';
+        toggle.setAttribute('aria-label', '启用条目'); toggle.dataset.field = 'enabled';
+        toggle.onchange = () => { entry.enabled = toggle.checked; entry.disable = !toggle.checked; commit(); render(); };
+        header.appendChild(toggle);
+        if (perm === 'toggle_only') header.appendChild(loreElement('span', 'cv-meta', '🔒'));
+        else {
+          const light = loreButton(header, entry.constant ? '🔵' : '🟢', () => { entry.constant = !entry.constant; commit(); render(); });
+          light.disabled = perm !== 'editable'; light.setAttribute('aria-label', '切换常驻 / 关键词策略');
+        }
+        const memo = loreElement('span', 'cv-grow', title(entry, perm)); header.appendChild(memo);
+        if (perm !== 'editable') header.appendChild(loreElement('span', 'cv-badge', perm === 'toggle_only' ? '仅开关' : '只读'));
+        if (perm !== 'toggle_only') {
+          const position = lorePosition(entry);
+          const label = position === 'at_depth' ? '@D' + (entry.extensions?.depth ?? entry.depth ?? 4) : position === 'before_char' ? '↑Char' : '↓Char';
+          header.appendChild(loreElement('span', 'cv-meta', label + ' · Order ' + (entry.insertion_order ?? entry.order ?? 100) + ' · ' + (entry.keys || entry.key || []).length + ' 关键词'));
+          const arrow = loreButton(header, panel.expanded.has(key) ? '▾' : '▸', () => {
+            if (panel.expanded.has(key)) panel.expanded.delete(key); else panel.expanded.add(key); render();
+          });
+          arrow.setAttribute('aria-label', '展开 / 折叠');
+        }
+        if (perm === 'editable') {
+          if (panel.policy.allow_create) loreButton(header, '复制', () => addEntry(entry));
+          loreButton(header, '删除', () => {
+            if (!topWin.confirm('删除世界书条目「' + title(entry, perm) + '」？')) return;
+            panel.entries.splice(index, 1); panel.expanded.delete(key); commit(); render();
+          });
+        }
+        row.appendChild(header); list.appendChild(row);
+        if (perm === 'toggle_only' || !panel.expanded.has(key)) return;
+        const fields = loreElement('div', 'cv-fields'); row.appendChild(fields); const readonly = perm === 'readonly';
+        function field(label, name, type, value, choices, change, wide = false) {
+          const wrapper = loreElement('label', 'cv-field' + (wide ? ' cv-wide' : ''), label);
+          const control = loreElement(type === 'textarea' ? 'textarea' : choices ? 'select' : 'input'); control.dataset.field = name;
+          if (choices) choices.forEach(([v, text]) => { const option = loreElement('option', '', text); option.value = String(v); control.appendChild(option); });
+          else if (type !== 'textarea') control.type = type;
+          if (type === 'checkbox') control.checked = Boolean(value); else control.value = String(value ?? '');
+          control.disabled = readonly; if (readonly && !choices && type !== 'checkbox') control.readOnly = true;
+          if (type === 'number') { control.min = '0'; control.step = '1'; if (name === 'probability') control.max = '100'; }
+          control.oninput = () => {
+            if (readonly) return;
+            let next = type === 'checkbox' ? control.checked : control.value;
+            if (type === 'number') {
+              next = Number(control.value);
+              if (control.value === '' || !Number.isFinite(next) || next < 0 || !Number.isInteger(next) || name === 'probability' && next > 100) {
+                control.setCustomValidity('请输入有效范围内的整数'); control.reportValidity(); return;
+              }
+            }
+            control.setCustomValidity(''); change(next); commit();
+          };
+          wrapper.appendChild(control); fields.appendChild(wrapper); return { wrapper, control };
+        }
+        function set(name, value) {
+          entry[name] = value;
+          if (['position', 'depth', 'role', 'probability', 'selectiveLogic', 'case_sensitive'].includes(name)) entry.extensions = { ...entry.extensions, [name]: value };
+        }
+        field('标题 / Memo', 'comment', 'text', entry.comment, null, v => { entry.comment = v; memo.textContent = title(entry, perm); }, true);
+        field('策略', 'constant', 'text', entry.constant ? 'true' : 'false', [['true', '🔵 蓝灯常驻'], ['false', '🟢 绿灯关键词']], v => { entry.constant = v === 'true'; render(); });
+        field('触发概率 %', 'probability', 'number', entry.extensions?.probability ?? entry.probability ?? 100, null, v => set('probability', v));
+        const position = lorePosition(entry); const roleValue = entry.extensions?.role ?? entry.role ?? 0;
+        const role = roleValue === 'user' ? 1 : roleValue === 'assistant' ? 2 : roleValue === 'system' ? 0 : roleValue;
+        field('插入位置', 'position', 'text', position, [['before_char', '角色定义前'], ['after_char', '角色定义后'], ['at_depth', '指定深度 @D']], v => { set('position', v); render(); });
+        const roleField = field('插入角色', 'role', 'text', role, [[0, 'System'], [1, 'User'], [2, 'Assistant']], v => set('role', Number(v)));
+        const depthField = field('深度', 'depth', 'number', entry.extensions?.depth ?? entry.depth ?? 4, null, v => set('depth', v));
+        roleField.wrapper.hidden = depthField.wrapper.hidden = position !== 'at_depth';
+        field('顺序 / Order', 'insertion_order', 'number', entry.insertion_order ?? entry.order ?? 100, null, v => { entry.insertion_order = entry.order = v; });
+        field('主关键词（逗号分隔，支持 /regex/i）', 'keys', 'text', (entry.keys || entry.key || []).join(', '), null, v => { entry.keys = entry.key = splitLorebookKeys(v); }, true);
+        field('次关键词', 'secondary_keys', 'text', (entry.secondary_keys || entry.keysecondary || []).join(', '), null, v => { entry.secondary_keys = entry.keysecondary = splitLorebookKeys(v); entry.selective = true; }, true);
+        field('筛选逻辑', 'selectiveLogic', 'text', entry.extensions?.selectiveLogic ?? entry.selectiveLogic ?? 0, [[0, 'AND ANY'], [1, 'NOT ALL'], [2, 'NOT ANY'], [3, 'AND ALL']], v => { set('selectiveLogic', Number(v)); entry.selective = true; });
+        field('区分大小写', 'case_sensitive', 'checkbox', entry.extensions?.case_sensitive ?? entry.case_sensitive ?? entry.caseSensitive ?? false, null, v => set('case_sensitive', v));
+        const content = field('正文内容', 'content', 'textarea', entry.content, null, v => { entry.content = v; updateCounter(); }, true);
+        const counter = loreElement('span', 'cv-meta'); content.wrapper.appendChild(counter);
+        function updateCounter() { const length = String(entry.content || '').length; counter.textContent = length + ' 字符 · ≈' + Math.ceil(length / 3) + ' Tokens'; }
+        updateCounter();
+      });
+      count.textContent = matches + ' 条匹配 / ' + panel.entries.length + ' 条可见'; count.dataset.matches = String(matches);
+    }
+    search.oninput = render; statusFilter.onchange = render; render(); topDoc.body.appendChild(panel.root);
+  }
+
+  function openLorebookModal(info) {
+    return openLorebookPanel(info);
+  }
+
+  async function closeLorebookModal() {
+    return closeLorebookPanel();
+  }
+
+  async function flushPendingLorebookSave() {
+    if (lorebookPanel) await flushLorebookPanel(lorebookPanel);
+    for (const state of vaultSaves.values()) {
+      if (state.running) await state.running;
+      if (state.pending) {
+        const job = state.pending;
+        await saveReencryptedVaultToCard(job.info, job.source);
+      }
+    }
+  }
+
   function renderUniversalInlineBar(info, isUnlocked) {
     let bar = topDoc.getElementById(INLINE_BAR_ID);
     if (!info) {
       if (bar) bar.remove();
       return;
     }
-
     const sendForm = topDoc.getElementById('send_form') || topDoc.getElementById('form_sheld');
     if (!sendForm) return;
-
     if (!bar) {
       bar = topDoc.createElement('div');
       bar.id = INLINE_BAR_ID;
@@ -1853,26 +2374,55 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
         'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 11px;margin:4px 0;border-radius:8px;font-size:12.5px;cursor:pointer;user-select:none;';
       sendForm.insertBefore(bar, sendForm.firstChild);
     }
-
     const isFullRestore = info.vault.mode === 'full_restore';
     const hasIntro = Boolean(info.vault.intro && String(info.vault.intro).trim());
-
+    bar.replaceChildren();
+    const label = topDoc.createElement('span');
+    const action = topDoc.createElement('span');
+    action.style.opacity = '.9';
+    action.style.textDecoration = 'underline';
     if (isUnlocked) {
       bar.style.background = 'rgba(16, 185, 129, 0.14)';
       bar.style.border = '1px solid rgba(16, 185, 129, 0.35)';
       bar.style.color = '#34d399';
-      bar.innerHTML = `<span>🔓 <b>${escapeHtml(info.charName)}</b> 已解锁游玩中</span><span style="opacity:.9;text-decoration:underline;">${hasIntro ? '📖 查看简介 / 管理' : '⚙️ 管理密钥'}</span>`;
+      label.textContent = `🔓 ${info.charName} 已解锁游玩中`;
+      action.textContent = hasIntro ? '📖 查看简介 / 管理' : '⚙️ 管理密钥';
       bar.onclick = () => showUnlockModal(info, true);
+      if (!isFullRestore) {
+        const worldButton = topDoc.createElement('button');
+        worldButton.id = 'th-card-vault-lorebook-button';
+        worldButton.type = 'button';
+        worldButton.textContent = '世界书 (已启用/可见)';
+        worldButton.style.cssText = 'border:1px solid rgba(52,211,153,.45);border-radius:6px;background:rgba(16,185,129,.18);color:inherit;padding:3px 8px;cursor:pointer;';
+        worldButton.onclick = event => {
+          event.stopPropagation();
+          openLorebookModal(info);
+        };
+        bar.append(label, worldButton, action);
+        updateLorebookButton(info);
+      } else {
+        bar.append(label, action);
+      }
     } else {
       bar.style.background = 'rgba(239, 68, 68, 0.16)';
       bar.style.border = '1px solid rgba(239, 68, 68, 0.45)';
       bar.style.color = '#fca5a5';
-      bar.innerHTML = `<span>🔒 <b>${escapeHtml(info.charName)}</b> ${isFullRestore ? '需验证密码以解锁完整角色卡' : '当前处于加密锁定状态'}</span><span style="background:#6366f1;color:#fff;padding:2px 9px;border-radius:6px;font-weight:600;">🔑 输入密码</span>`;
+      label.textContent = `🔒 ${info.charName} ${isFullRestore ? '需验证密码以解锁完整角色卡' : '当前处于加密锁定状态'}`;
+      action.textContent = '🔑 输入密码';
+      action.style.background = '#6366f1';
+      action.style.color = '#fff';
+      action.style.padding = '2px 9px';
+      action.style.borderRadius = '6px';
+      action.style.fontWeight = '600';
       bar.onclick = () => showUnlockModal(info, false);
+      bar.append(label, action);
     }
   }
 
   function updateAllButtons(info, isUnlocked) {
+    if (lorebookPanel && (!info || !isUnlocked || info.vault.card_id !== lorebookPanel.info.vault.card_id || info.vault.mode === 'full_restore')) {
+      closeLorebookPanel(true).catch(reportLorebookError);
+    }
     renderUniversalInlineBar(info, isUnlocked);
     try {
       if (typeof replaceScriptButtons === 'function') {
@@ -1958,8 +2508,11 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
           notify('success', '已将第 0 层重置为真实开场白！');
         }
       };
-      box.querySelector('#cv-btn-relock').onclick = () => {
+      box.querySelector('#cv-btn-relock').onclick = async () => {
+        try { await closeLorebookPanel(); await flushPendingLorebookSave(); }
+        catch (error) { reportLorebookError(error); return; }
         topWin.localStorage.removeItem(getStorageKey(info.vault.card_id));
+        memoryKeys.delete(info.vault.card_id);
         unlockedCardId = null;
         unlockedPayload = null;
         clearInjectedPrompts();
@@ -2166,8 +2719,10 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
   }
 
   if (typeof eventOn === 'function' && typeof tavern_events !== 'undefined') {
-    const onChatSwitch = () => {
-      setTimeout(() => refreshLockStateForCurrentChat(true), 180);
+    const onChatSwitch = async () => {
+      try { await closeLorebookPanel(true); await flushPendingLorebookSave(); }
+      catch (error) { reportLorebookError(error); }
+      setTimeout(() => refreshLockStateForCurrentChat(true).catch(reportLorebookError), 180);
     };
     eventOn(tavern_events.CHAT_CHANGED, onChatSwitch);
     if (tavern_events.APP_READY) eventOn(tavern_events.APP_READY, onChatSwitch);
@@ -2266,6 +2821,7 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
   }
 
   $(window).on('pagehide', () => {
+    closeLorebookPanel(true).then(() => flushPendingLorebookSave()).catch(reportLorebookError);
     clearInjectedPrompts();
     closeUnlockModal();
     if (topWin.__CARD_VAULT_RUNTIME_API__) {

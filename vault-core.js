@@ -634,6 +634,9 @@
     if (!plainBytes && modeSuffix) {
       plainBytes = aeadDecrypt(keyBytes, nonce, ciphertext, tag, utf8ToBytes(`card-vault:v1:${vault.card_id}`));
     }
+    if (!plainBytes && !modeSuffix) {
+      plainBytes = aeadDecrypt(keyBytes, nonce, ciphertext, tag, utf8ToBytes(`card-vault:v1:${vault.card_id}:memory_play`));
+    }
     if (!plainBytes) return null;
     return JSON.parse(bytesToUtf8(plainBytes));
   }
@@ -656,6 +659,147 @@
   // ============================================================================
   function deepClone(obj) {
     return obj === undefined ? undefined : JSON.parse(JSON.stringify(obj));
+  }
+
+  const LOREBOOK_PERMISSIONS = ['editable', 'readonly', 'toggle_only', 'hidden'];
+
+  function normalizeLorebookPermission(perm, fallback = 'editable') {
+    return LOREBOOK_PERMISSIONS.includes(perm) ? perm :
+      LOREBOOK_PERMISSIONS.includes(fallback) ? fallback : 'editable';
+  }
+
+  function getLorebookEntryKey(entry, index) {
+    return String(entry.id ?? entry.uid ?? index);
+  }
+
+  function getLorebookEntriesArray(book) {
+    if (!book || book.entries == null) return [];
+    if (typeof book.entries !== 'object') throw new TypeError('世界书 entries 必须是数组或对象');
+    const entries = deepClone(Object.values(book.entries));
+    const used = new Set();
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new TypeError('世界书条目必须是对象');
+      for (const id of [entry.id, entry.uid]) {
+        if (id != null && !['string', 'number'].includes(typeof id)) throw new TypeError('条目标识必须是字符串或数字');
+      }
+      if (entry.id != null || entry.uid != null) {
+        const key = getLorebookEntryKey(entry);
+        if (used.has(key)) throw new Error('世界书条目标识重复: ' + key);
+        used.add(key);
+      }
+    }
+    entries.forEach((entry, index) => {
+      if (entry.id == null && entry.uid == null) {
+        let id = index;
+        while (used.has(String(id))) id++;
+        entry.id = entry.uid = id;
+        used.add(String(id));
+      } else {
+        if (entry.id == null) entry.id = entry.uid;
+        if (entry.uid == null) entry.uid = entry.id;
+      }
+    });
+    return entries;
+  }
+
+  function normalizeLorebookPolicy(rawPolicy, book) {
+    const raw = rawPolicy || {};
+    if (typeof raw !== 'object' || Array.isArray(raw)) throw new TypeError('世界书权限策略必须是对象');
+    getLorebookEntriesArray(book);
+    const fallback = normalizeLorebookPermission(raw.default_permission);
+    if (raw.entries != null && (typeof raw.entries !== 'object' || Array.isArray(raw.entries))) {
+      throw new TypeError('世界书权限 entries 必须是对象');
+    }
+    return {
+      default_permission: fallback,
+      allow_create: raw.allow_create === undefined ? true : Boolean(raw.allow_create),
+      entries: Object.fromEntries(Object.entries(raw.entries || {}).map(([key, perm]) =>
+        [key, normalizeLorebookPermission(perm, fallback)]))
+    };
+  }
+
+  function getEntryPermission(entry, index, policy) {
+    const fallback = normalizeLorebookPermission(policy && policy.default_permission);
+    const key = getLorebookEntryKey(entry, index);
+    return normalizeLorebookPermission(policy && policy.entries &&
+      Object.prototype.hasOwnProperty.call(policy.entries, key) ? policy.entries[key] : fallback, fallback);
+  }
+
+  function synchronizeLorebookEntry(entry, original = {}) {
+    const result = deepClone(entry);
+    for (const [primary, alias, fallback] of [
+      ['keys', 'key', []], ['secondary_keys', 'keysecondary', []],
+      ['insertion_order', 'order', 100]
+    ]) {
+      const aliasChanged = JSON.stringify(entry[alias]) !== JSON.stringify(original[alias]);
+      const primaryChanged = JSON.stringify(entry[primary]) !== JSON.stringify(original[primary]);
+      result[primary] = deepClone(!primaryChanged && aliasChanged ? entry[alias] : entry[primary] ?? entry[alias] ?? fallback);
+      result[alias] = deepClone(result[primary]);
+    }
+    const changedDisable = entry.disable !== original.disable && entry.enabled === original.enabled;
+    result.enabled = changedDisable ? !Boolean(entry.disable) : entry.enabled !== undefined ? Boolean(entry.enabled) : !entry.disable;
+    result.disable = !result.enabled;
+    return result;
+  }
+
+  function applyLorebookEditsWithPolicy(originalBook, policy, editedVisibleEntries) {
+    if (!Array.isArray(editedVisibleEntries)) throw new TypeError('编辑后的世界书条目必须是数组');
+    const book = deepClone(originalBook || { entries: [] });
+    const originals = getLorebookEntriesArray(book);
+    const normalizedPolicy = normalizeLorebookPolicy(policy, book);
+    const edits = new Map();
+    editedVisibleEntries.forEach((entry, index) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new TypeError('编辑条目必须是对象');
+      const key = getLorebookEntryKey(entry, index);
+      if (edits.has(key)) throw new Error('编辑条目标识重复: ' + key);
+      edits.set(key, entry);
+    });
+    const originalKeys = new Set(originals.map(getLorebookEntryKey));
+    const reserved = new Set([...originalKeys, ...originals.flatMap(e => [String(e.id), String(e.uid)])]);
+    const result = [];
+    originals.forEach((entry, index) => {
+      const perm = getEntryPermission(entry, index, normalizedPolicy);
+      const edit = edits.get(getLorebookEntryKey(entry, index));
+      if (perm === 'editable') {
+        if (edit) result.push(synchronizeLorebookEntry({ ...entry, ...edit, id: entry.id, uid: entry.uid }, entry));
+      } else if (perm === 'toggle_only' && edit) {
+        const toggled = synchronizeLorebookEntry({ ...entry, enabled: edit.enabled, disable: edit.disable }, entry);
+        result.push({ ...entry, enabled: toggled.enabled, disable: toggled.disable });
+      } else result.push(entry);
+    });
+    if (normalizedPolicy.allow_create) {
+      editedVisibleEntries.forEach((entry, index) => {
+        if (originalKeys.has(getLorebookEntryKey(entry, index))) return;
+        let id = 0;
+        while (reserved.has(String(id))) id++;
+        reserved.add(String(id));
+        result.push(synchronizeLorebookEntry({ ...entry, id, uid: id,
+          extensions: { ...entry.extensions, card_vault_user_created: true } }));
+      });
+    }
+    book.entries = result;
+    return book;
+  }
+
+  function reencryptVaultWithKey(existingVault, newPayload, keyBytes) {
+    if (!existingVault || existingVault.v !== 1 || typeof existingVault.card_id !== 'string' || !existingVault.card_id.trim()) {
+      throw new TypeError('无效的 encrypted_vault / card_id');
+    }
+    const kdf = existingVault.kdf;
+    if (!kdf || kdf.alg !== 'PBKDF2-SHA256' || !Number.isSafeInteger(kdf.iter) || kdf.iter < 1 ||
+        typeof kdf.salt !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(kdf.salt) || base64ToBytes(kdf.salt).length !== 16) {
+      throw new TypeError('无效的 vault KDF');
+    }
+    if (!(keyBytes instanceof Uint8Array) || keyBytes.length !== 32) throw new TypeError('密钥必须为 32 字节 Uint8Array');
+    if (!newPayload || typeof newPayload !== 'object' || Array.isArray(newPayload)) throw new TypeError('payload 必须是对象');
+    const mode = existingVault.mode || 'memory_play';
+    if (!['memory_play', 'full_restore'].includes(mode)) throw new TypeError('无效的 vault mode');
+    const nonce = randomBytes(12);
+    if (existingVault.cipher && bytesToBase64(nonce) === existingVault.cipher.nonce) throw new Error('随机 nonce 重复，请重试');
+    const { ciphertext, tag } = aeadEncrypt(keyBytes, nonce, utf8ToBytes(JSON.stringify(newPayload)),
+      utf8ToBytes(`card-vault:v1:${existingVault.card_id}:${mode}`));
+    return { ...deepClone(existingVault), cipher: { alg: 'ChaCha20-Poly1305',
+      nonce: bytesToBase64(nonce), tag: bytesToBase64(tag), data: bytesToBase64(ciphertext) }, updated_at: Date.now() };
   }
 
   function normalizeCardRoot(rawCard) {
@@ -685,10 +829,10 @@
     return card;
   }
 
-  function extractSensitivePayload(rawCard) {
+  function extractSensitivePayload(rawCard, options = {}) {
     const card = normalizeCardRoot(rawCard);
     const d = card.data;
-    return {
+    const payload = {
       meta: {
         v: 1,
         name: d.name || card.name || '',
@@ -711,6 +855,11 @@
       },
       character_book: deepClone(d.character_book ?? null)
     };
+    if (options.lorebookPolicy !== undefined && options.mode !== 'full_restore') {
+      if (payload.character_book) payload.character_book.entries = getLorebookEntriesArray(payload.character_book);
+      payload.lorebook_policy = normalizeLorebookPolicy(options.lorebookPolicy, payload.character_book);
+    }
+    return payload;
   }
 
   function lockCardJson(rawCard, password, options) {
@@ -722,7 +871,7 @@
       throw new Error('这张角色卡已经是加密状态！请拖入原始明文角色卡进行加密。');
     }
 
-    const payload = extractSensitivePayload(card);
+    const payload = extractSensitivePayload(card, opts);
     const mode = opts.mode === 'full_restore' ? 'full_restore' : 'memory_play';
     const cardIntro = typeof opts.cardIntro === 'string' ? opts.cardIntro.trim() : '';
     const poisonEnabled = Boolean(opts.poisonEnabled);
@@ -1172,6 +1321,15 @@ body{margin:0;padding:4px 2px;font-family:-apple-system,BlinkMacSystemFont,"Sego
     encryptVaultPayload,
     decryptVault,
     decryptVaultWithKey,
+    LOREBOOK_PERMISSIONS,
+    normalizeLorebookPermission,
+    getLorebookEntriesArray,
+    getLorebookEntryKey,
+    normalizeLorebookPolicy,
+    getEntryPermission,
+    applyLorebookEditsWithPolicy,
+    reencryptVaultWithKey,
+    extractSensitivePayload,
     lockCardJson,
     readCardFromPng,
     writeCardToPng,

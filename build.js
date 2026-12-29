@@ -107,6 +107,21 @@ const htmlTemplate = `<!DOCTYPE html>
   }
   .ok { color: var(--ok); }
   .err { color: var(--err); }
+  .lorebook-policy { margin-top: 16px; padding: 12px; border: 1px solid var(--border); border-radius: 11px; background: #121620; }
+  .lorebook-policy[hidden] { display: none; }
+  .lorebook-policy h2 { margin: 0 0 4px; font-size: 0.94rem; }
+  .lore-summary, .lore-empty { font-size: 0.8rem; color: var(--muted); margin: 7px 0; }
+  .lore-check { display: flex; align-items: center; gap: 8px; font-size: 0.82rem; margin: 10px 0; }
+  .lore-check input { accent-color: var(--accent); }
+  .lore-tools { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  .lore-tools button { flex: 1 1 auto; min-width: 0; padding: 6px 8px; font-size: 0.76rem; border-radius: 7px; }
+  .lore-list { max-height: 320px; overflow-y: auto; scrollbar-color: var(--border) #10131a; }
+  .lore-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 9px 0; border-top: 1px solid var(--border); }
+  .lore-row-title { font-size: 0.83rem; font-weight: 600; overflow-wrap: anywhere; }
+  .lore-row-meta { color: var(--muted); font-size: 0.73rem; overflow-wrap: anywhere; margin-top: 3px; }
+  .lore-row select { max-width: 110px; background: #10131a; border: 1px solid var(--border); color: var(--text); padding: 6px 7px; border-radius: 7px; font-size: 0.78rem; }
+  .lore-light { display: inline-block; border-radius: 99px; width: 8px; height: 8px; margin: 0 4px 1px; background: var(--ok); }
+  .lore-light.constant { background: #6366f1; }
   details { margin-top: 12px; }
   summary { cursor: pointer; color: var(--muted); font-size: 0.85rem; user-select: none; }
 </style>
@@ -174,6 +189,24 @@ const htmlTemplate = `<!DOCTYPE html>
       <textarea id="lockedGreeting">&gt; **【角色卡已加密保护】** 请确保已安装并启用 **酒馆助手 (JS-Slash-Runner)**，直接在下方密码框中输入作者发布的密码即可解锁（若未弹出窗口无需手动翻找脚本开关）。</textarea>
     </details>
 
+    <section class="lorebook-policy" id="lorebookPolicy" hidden>
+      <h2>世界书条目权限配置</h2>
+      <div id="loreSummary" class="lore-summary" aria-live="polite"></div>
+      <label class="lore-check"><input id="loreAllowCreate" type="checkbox" checked>允许用户在酒馆内新建自定义世界书条目</label>
+      <div id="loreControls" hidden>
+        <input id="loreSearch" type="text" placeholder="搜索名称、备注或关键词" aria-label="搜索世界书条目" autocomplete="off">
+        <label class="lore-check"><input id="loreFilteredOnly" type="checkbox" checked>批量操作仅应用当前筛选结果</label>
+        <div class="lore-tools" id="loreBulk">
+          <button type="button" class="secondary" data-permission="editable">全部可编辑</button>
+          <button type="button" class="secondary" data-permission="toggle_only">全部仅开关</button>
+          <button type="button" class="secondary" data-permission="readonly">全部只读</button>
+          <button type="button" class="secondary" data-permission="hidden">全部隐藏</button>
+        </div>
+        <div id="loreList" class="lore-list"></div>
+      </div>
+      <div id="loreEmpty" class="lore-empty" hidden>该角色卡暂未内置世界书（解锁后可按上方设置允许玩家新建条目）</div>
+    </section>
+
     <div class="btn-row">
       <button id="btnLock" disabled>加密并下载 PNG</button>
       <button id="btnVerify" class="secondary" disabled>校验密码</button>
@@ -216,6 +249,115 @@ const EMBEDDED_UNLOCKER_SCRIPT = __UNLOCKER_SCRIPT_JSON__;
   let currentBytes = null;
   let currentFileName = '';
   let thumbUrl = null;
+  let fileGeneration = 0;
+  let loreRows = [];
+  let lorePermissions = new Map();
+  let loreAvailable = false;
+  const lorePanel = document.getElementById('lorebookPolicy');
+  const loreSummary = document.getElementById('loreSummary');
+  const loreAllowCreate = document.getElementById('loreAllowCreate');
+  const loreControls = document.getElementById('loreControls');
+  const loreSearch = document.getElementById('loreSearch');
+  const loreFilteredOnly = document.getElementById('loreFilteredOnly');
+  const loreBulk = document.getElementById('loreBulk');
+  const loreList = document.getElementById('loreList');
+  const loreEmpty = document.getElementById('loreEmpty');
+  const loreLabels = { editable: '可编辑', readonly: '只读', toggle_only: '仅开关', hidden: '隐藏' };
+
+  function loreStrings(value) {
+    if (Array.isArray(value)) return value.filter(v => typeof v === 'string');
+    return typeof value === 'string' ? [value] : [];
+  }
+
+  function initLorebook(book, available) {
+    loreAvailable = available;
+    loreRows = available ? CardVaultCore.getLorebookEntriesArray(book).map((entry, index) => {
+      const keywords = [...loreStrings(entry.keys ?? entry.key), ...loreStrings(entry.secondary_keys ?? entry.keysecondary)];
+      const title = [entry.comment, entry.name].find(v => typeof v === 'string' && v.trim()) || keywords[0] || '未命名条目';
+      return { key: CardVaultCore.getLorebookEntryKey(entry, index), index, title, keywords,
+        search: [title, ...loreStrings(entry.comment), ...loreStrings(entry.name), ...keywords].join(' ').toLowerCase(),
+        enabled: entry.enabled !== undefined ? Boolean(entry.enabled) : !entry.disable, constant: Boolean(entry.constant) };
+    }) : [];
+    lorePermissions = new Map(loreRows.map(row => [row.key, 'editable']));
+    loreAllowCreate.checked = true;
+    loreFilteredOnly.checked = true;
+    loreSearch.value = '';
+    renderLorebook();
+  }
+
+  function filteredLoreRows() {
+    const term = loreSearch.value.trim().toLowerCase();
+    return loreRows.filter(row => !term || row.search.includes(term));
+  }
+
+  function loreDistribution() {
+    const counts = { editable: 0, readonly: 0, toggle_only: 0, hidden: 0 };
+    for (const permission of lorePermissions.values()) counts[permission]++;
+    return Object.keys(loreLabels).map(permission => loreLabels[permission] + ' ' + counts[permission] + ' 条').join(' / ');
+  }
+
+  function renderLorebook() {
+    lorePanel.hidden = !loreAvailable || selectedMode !== 'memory_play';
+    loreSummary.textContent = '共 ' + loreRows.length + ' 条世界书 | ' + loreDistribution();
+    loreControls.hidden = loreRows.length === 0;
+    loreEmpty.hidden = loreRows.length !== 0;
+    loreList.replaceChildren();
+    for (const row of filteredLoreRows()) {
+      const item = document.createElement('div');
+      item.className = 'lore-row';
+      const details = document.createElement('div');
+      const title = document.createElement('div');
+      title.className = 'lore-row-title';
+      title.textContent = (row.index + 1) + '. ';
+      const badge = document.createElement('span');
+      badge.className = 'badge ' + (row.enabled ? 'plain' : 'locked');
+      badge.textContent = row.enabled ? '已启用' : '已停用';
+      const light = document.createElement('span');
+      light.className = 'lore-light' + (row.constant ? ' constant' : '');
+      const label = document.createElement('span');
+      label.textContent = (row.constant ? '常驻 · ' : '关键词 · ') + row.title;
+      title.append(badge, light, label);
+      const meta = document.createElement('div');
+      meta.className = 'lore-row-meta';
+      meta.textContent = row.keywords.join(' / ').slice(0, 160) || '无关键词';
+      details.append(title, meta);
+      const select = document.createElement('select');
+      select.setAttribute('aria-label', row.title + ' 权限');
+      for (const permission of CardVaultCore.LOREBOOK_PERMISSIONS) {
+        const option = document.createElement('option');
+        option.value = permission;
+        option.textContent = loreLabels[permission];
+        select.append(option);
+      }
+      select.value = lorePermissions.get(row.key);
+      select.addEventListener('change', () => {
+        lorePermissions.set(row.key, select.value);
+        loreSummary.textContent = '共 ' + loreRows.length + ' 条世界书 | ' + loreDistribution();
+      });
+      item.append(details, select);
+      loreList.append(item);
+    }
+    if (loreRows.length && !loreList.childElementCount) {
+      const empty = document.createElement('div');
+      empty.className = 'lore-empty';
+      empty.textContent = '没有符合筛选条件的条目。';
+      loreList.append(empty);
+    }
+  }
+
+  function getLorebookPolicy() {
+    return { default_permission: 'editable', allow_create: loreAllowCreate.checked,
+      entries: Object.fromEntries(lorePermissions) };
+  }
+
+  loreSearch.addEventListener('input', renderLorebook);
+  loreBulk.addEventListener('click', event => {
+    const button = event.target.closest('button[data-permission]');
+    if (!button || !CardVaultCore.LOREBOOK_PERMISSIONS.includes(button.dataset.permission)) return;
+    const selectedRows = loreFilteredOnly.checked ? filteredLoreRows() : loreRows;
+    for (const row of selectedRows) lorePermissions.set(row.key, button.dataset.permission);
+    renderLorebook();
+  });
 
   const radioCards = document.querySelectorAll('#modeGrid .mode-card');
   radioCards.forEach(cardEl => {
@@ -226,6 +368,7 @@ const EMBEDDED_UNLOCKER_SCRIPT = __UNLOCKER_SCRIPT_JSON__;
       radio.checked = true;
       selectedMode = radio.value;
       introSection.style.opacity = selectedMode === 'memory_play' ? '1' : '0.85';
+      renderLorebook();
     });
   });
 
@@ -248,8 +391,15 @@ const EMBEDDED_UNLOCKER_SCRIPT = __UNLOCKER_SCRIPT_JSON__;
 
   async function handleFile(file) {
     if (!file) return;
+    const generation = ++fileGeneration;
+    currentBytes = null;
+    btnLock.disabled = true;
+    btnVerify.disabled = true;
+    cardInfo.style.display = 'none';
+    initLorebook(null, false);
     try {
       const ab = await file.arrayBuffer();
+      if (generation !== fileGeneration) return;
       const bytes = new Uint8Array(ab);
       const parsed = CardVaultCore.readCardFromPng(bytes);
       currentBytes = bytes;
@@ -262,6 +412,7 @@ const EMBEDDED_UNLOCKER_SCRIPT = __UNLOCKER_SCRIPT_JSON__;
       const d = parsed.card.data || parsed.card;
       const vault = d.extensions && d.extensions[CardVaultCore.VAULT_EXT_KEY];
       const isLocked = Boolean(vault);
+      initLorebook(d.character_book, !isLocked);
 
       charName.textContent = d.name || '(未命名角色)';
       if (isLocked) {
@@ -299,6 +450,9 @@ const EMBEDDED_UNLOCKER_SCRIPT = __UNLOCKER_SCRIPT_JSON__;
       cardInfo.style.display = 'flex';
       statusLog.style.display = 'none';
     } catch (err) {
+      if (generation !== fileGeneration) return;
+      currentBytes = null;
+      initLorebook(null, false);
       log('读取 PNG 失败：' + err.message, 'err');
     }
   }
@@ -331,6 +485,7 @@ const EMBEDDED_UNLOCKER_SCRIPT = __UNLOCKER_SCRIPT_JSON__;
         const usePoison = Boolean(poisonToggle.checked);
         const res = CardVaultCore.lockPngCard(currentBytes, pwd, {
           mode: selectedMode,
+          ...(selectedMode === 'memory_play' ? { lorebookPolicy: getLorebookPolicy() } : {}),
           cardIntro: introVal,
           poisonEnabled: usePoison,
           poisonTokens: 200000,
@@ -348,6 +503,7 @@ const EMBEDDED_UNLOCKER_SCRIPT = __UNLOCKER_SCRIPT_JSON__;
           '已加密字段：人设 ' + res.stats.descriptionChars + ' 字 / 开场白 ' + res.stats.greetingsCount + ' 个 / 世界书 ' + res.stats.lorebookEntriesCount + ' 条\\n' +
           (introVal ? '公开简介：已附带 (' + introVal.length + ' 字)\\n' : '') +
           (usePoison ? '乱码投毒：已启用 (200,000 Token 高熵乱码 + 强制最大长度乱码输出)\\n' : '') +
+          (selectedMode === 'memory_play' && loreRows.length ? '世界书权限：' + loreDistribution() + '\\n' : '') +
           (selectedMode === 'full_restore'
             ? '解锁行为：在酒馆输入正确密码后，自动还原为原生角色卡并导入独立世界书，可自由查看与修改。'
             : '解锁行为：在酒馆输入正确密码后即可游玩并查阅简介，角色面板与世界书保持空壳防二次导出。'),
